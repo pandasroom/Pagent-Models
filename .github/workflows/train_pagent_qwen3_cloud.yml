@@ -1,0 +1,98 @@
+name: Train & Export Pagent-Qwen3 GGUF Models (Cloud Metal GPU)
+on:
+  workflow_dispatch:
+    inputs:
+      minutes_06b:
+        description: "Training minutes for Pagent-Qwen3-0.6B"
+        required: false
+        default: "70"
+      minutes_17b:
+        description: "Training minutes for Pagent-Qwen3-1.7B"
+        required: false
+        default: "90"
+
+permissions:
+  contents: write
+
+jobs:
+  train-06b:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fine-Tune Pagent-Qwen3-0.6B on Cloud Apple Silicon Metal GPU
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U mlx mlx-lm safetensors
+          /tmp/venv/bin/python -u cloud_train_mlx.py             --mlx-model "mlx-community/Qwen3-0.6B-4bit"             --base-hf-model "Qwen/Qwen3-0.6B"             --export-prefix "Pagent-Qwen3-0.6B"             --target-minutes "${{ inputs.minutes_06b || '70' }}"             --min-iters 1600             --max-iters 7500             --batch-size 4             --rank 24             --scale 2.0             --lr 2.4e-4             --max-seq-len 224             --out-adapter-dir "/tmp/out_adapters_06b"
+      - name: Upload 0.6B LoRA Adapter Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapters-Pagent-Qwen3-0.6B
+          path: /tmp/out_adapters_06b/*
+          retention-days: 14
+
+  export-06b:
+    needs: [train-06b]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download 0.6B LoRA Adapter Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: adapters-Pagent-Qwen3-0.6B
+          path: /tmp/in_adapters_06b
+      - name: Merge onto Pristine FP16 Qwen3-0.6B, Convert & Quantize to GGUF (IQ4_XS + Q4_K_M)
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/venv/bin/pip install -q -U huggingface_hub safetensors sentencepiece protobuf transformers
+          /tmp/venv/bin/python -u cloud_export_gguf.py             --base-hf-model "Qwen/Qwen3-0.6B"             --adapter-dir "/tmp/in_adapters_06b"             --export-prefix "Pagent-Qwen3-0.6B"             --out-dir "/tmp/gguf_out_06b"
+      - name: Publish Pagent-Qwen3-0.6B GGUFs to GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh /tmp/gguf_out_06b/
+          gh release upload v1.0.0 /tmp/gguf_out_06b/* --clobber
+
+  train-17b:
+    runs-on: macos-15
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fine-Tune Pagent-Qwen3-1.7B on Cloud Apple Silicon Metal GPU
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U mlx mlx-lm safetensors
+          /tmp/venv/bin/python -u cloud_train_mlx.py             --mlx-model "mlx-community/Qwen3-1.7B-4bit"             --base-hf-model "Qwen/Qwen3-1.7B"             --export-prefix "Pagent-Qwen3-1.7B"             --target-minutes "${{ inputs.minutes_17b || '90' }}"             --min-iters 1200             --max-iters 6000             --batch-size 4             --rank 24             --scale 2.0             --lr 2.0e-4             --max-seq-len 224             --out-adapter-dir "/tmp/out_adapters_17b"
+      - name: Upload 1.7B LoRA Adapter Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: adapters-Pagent-Qwen3-1.7B
+          path: /tmp/out_adapters_17b/*
+          retention-days: 14
+
+  export-17b:
+    needs: [train-17b]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download 1.7B LoRA Adapter Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: adapters-Pagent-Qwen3-1.7B
+          path: /tmp/in_adapters_17b
+      - name: Merge onto Pristine FP16 Qwen3-1.7B, Convert & Quantize to GGUF (IQ4_XS + Q4_K_M)
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/venv/bin/pip install -q -U huggingface_hub safetensors sentencepiece protobuf transformers
+          /tmp/venv/bin/python -u cloud_export_gguf.py             --base-hf-model "Qwen/Qwen3-1.7B"             --adapter-dir "/tmp/in_adapters_17b"             --export-prefix "Pagent-Qwen3-1.7B"             --out-dir "/tmp/gguf_out_17b"
+      - name: Publish Pagent-Qwen3-1.7B GGUFs to GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ls -lh /tmp/gguf_out_17b/
+          gh release upload v1.0.0 /tmp/gguf_out_17b/* --clobber
