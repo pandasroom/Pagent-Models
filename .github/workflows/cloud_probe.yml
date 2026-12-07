@@ -8,11 +8,9 @@ jobs:
     steps:
       - name: Check Apple Silicon Metal & PyTorch MPS / MLX
         run: |
-          uname -a
-          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
-          system_profiler SPDisplaysDataType || true
-          pip3 install -q mlx torch
-          python3 - << 'PY'
+          python3 -m venv /tmp/v
+          /tmp/v/bin/pip install -q mlx torch
+          /tmp/v/bin/python - << 'PY'
           import mlx.core as mx, torch, time
           print("MLX default device:", mx.default_device(), "metal available:", mx.metal.is_available())
           print("PyTorch MPS available:", torch.backends.mps.is_available())
@@ -25,27 +23,33 @@ jobs:
           dt = time.time() - t0
           tflops = (20 * 2 * (2048**3)) / dt / 1e12
           print(f"MLX 2048x2048 matmul: {dt:.3f}s ({tflops:.2f} TFLOPS)")
+          ta = torch.randn(2048, 2048, dtype=torch.float32)
+          tb = torch.randn(2048, 2048, dtype=torch.float32)
+          _ = ta @ tb
+          t1 = time.time()
+          for _ in range(20):
+              tc = ta @ tb
+          dt2 = time.time() - t1
+          print(f"macOS Accelerate AMX FP32 matmul: {dt2:.3f}s ({(20*2*(2048**3))/dt2/1e12:.2f} TFLOPS)")
           PY
 
   probe-ubuntu:
     runs-on: ubuntu-latest
     steps:
-      - name: Check EPYC AVX-512 BF16 TFLOPS
+      - name: Check Ubuntu CPU TFLOPS
         run: |
-          lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 10
-          free -h
-          python3 - << 'PY'
-          import subprocess, sys
-          subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "torch", "--index-url", "https://download.pytorch.org/whl/cpu"])
+          python3 -m venv /tmp/v
+          /tmp/v/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/v/bin/python - << 'PY'
           import torch, time
-          torch.set_num_threads(torch.get_num_threads())
-          a = torch.randn(2048, 2048, dtype=torch.bfloat16)
-          b = torch.randn(2048, 2048, dtype=torch.bfloat16)
-          _ = a @ b
-          t0 = time.time()
-          for _ in range(20):
-              c = a @ b
-          dt = time.time() - t0
-          tflops = (20 * 2 * (2048**3)) / dt / 1e12
-          print(f"Ubuntu CPU BF16 2048x2048 matmul ({torch.get_num_threads()} threads): {dt:.3f}s ({tflops:.2f} TFLOPS)")
+          for dt_name, dt_type in [("fp32", torch.float32), ("bf16", torch.bfloat16)]:
+              a = torch.randn(2048, 2048, dtype=dt_type)
+              b = torch.randn(2048, 2048, dtype=dt_type)
+              _ = a @ b
+              t0 = time.time()
+              for _ in range(20):
+                  c = a @ b
+              dt = time.time() - t0
+              tflops = (20 * 2 * (2048**3)) / dt / 1e12
+              print(f"Ubuntu CPU {dt_name} matmul ({torch.get_num_threads()} threads): {dt:.3f}s ({tflops:.2f} TFLOPS)")
           PY
