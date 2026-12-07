@@ -1,0 +1,94 @@
+name: Stage-2 Cloud Metal GPU Warm-Start Refinement -> GGUF
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        required: true
+        default: "47811861460"
+      artifact_name:
+        required: true
+        default: "adapters-Pagent-Qwen3-0.6B"
+      mlx_model:
+        required: true
+        default: "mlx-community/Qwen3-0.6B-4bit"
+      base_hf_model:
+        required: true
+        default: "Qwen/Qwen3-0.6B"
+      export_prefix:
+        required: true
+        default: "Pagent-Qwen3-0.6B"
+      target_minutes:
+        required: false
+        default: "42"
+      min_iters:
+        required: false
+        default: "1100"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  refine-mlx:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Stage-2 Warm-Start LoRA Continuation on Cloud Metal GPU
+        run: |
+          mkdir -p /tmp/prev_adapters /tmp/out_stage2
+          gh run download "${{ inputs.source_run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name "${{ inputs.artifact_name }}" \
+            --dir /tmp/prev_adapters
+          ls -lh /tmp/prev_adapters/adapters.safetensors
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U mlx mlx-lm safetensors
+          /tmp/venv/bin/python -u cloud_train_mlx.py \
+            --mlx-model "${{ inputs.mlx_model }}" \
+            --base-hf-model "${{ inputs.base_hf_model }}" \
+            --export-prefix "${{ inputs.export_prefix }}" \
+            --target-minutes "${{ inputs.target_minutes }}" \
+            --min-iters "${{ inputs.min_iters }}" \
+            --max-iters 4000 \
+            --batch-size 4 \
+            --rank 24 \
+            --scale 2.0 \
+            --lr 1.1e-4 \
+            --max-seq-len 224 \
+            --resume-adapter-file "/tmp/prev_adapters/adapters.safetensors" \
+            --offset-examples 6400 \
+            --boost-buckets "sp.multi_intent,memo.search,memo.note,memo.spec,ppl.gift,hab.pet,hab.home,f.workouts_log,lst.sizes,rem.later,pw.lock" \
+            --out-adapter-dir "/tmp/out_stage2"
+      - name: Upload Stage-2 Adapter Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage2-${{ inputs.export_prefix }}
+          path: /tmp/out_stage2/*
+          retention-days: 14
+
+  export-stage2:
+    needs: [refine-mlx]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage2-${{ inputs.export_prefix }}
+          path: /tmp/in_stage2
+      - name: Merge Stage-2 Adapter onto Pristine FP16 & Upload GGUFs to v1.1.0
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/venv/bin/pip install -q -U huggingface_hub safetensors sentencepiece protobuf transformers
+          /tmp/venv/bin/python -u cloud_export_gguf.py \
+            --base-hf-model "${{ inputs.base_hf_model }}" \
+            --adapter-dir "/tmp/in_stage2" \
+            --export-prefix "${{ inputs.export_prefix }}" \
+            --out-dir "/tmp/gguf_stage2"
+          gh release upload v1.1.0 /tmp/gguf_stage2/* --clobber

@@ -47,7 +47,7 @@ def normalize_prompt_to_short(prompt_str: str, rng: random.Random) -> str:
     return f"<|im_start|>system\n{SHORT_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n" + prompt_str[idx + len(marker):]
 
 
-def load_and_stratify(gz_path: str, strip_im_end: bool, seed: int = 20261207):
+def load_and_stratify(gz_path: str, strip_im_end: bool, seed: int = 20261207, boost_buckets: set | None = None):
     rng = random.Random(seed)
     buckets = collections.defaultdict(list)
     with gzip.open(gz_path, "rt", encoding="utf-8") as f:
@@ -63,8 +63,15 @@ def load_and_stratify(gz_path: str, strip_im_end: bool, seed: int = 20261207):
                 comp = comp[: -len("<|im_end|>")]
             elif not strip_im_end and not comp.endswith("<|im_end|>"):
                 comp = comp + "<|im_end|>"
-            buckets[(r.get("locale", "unk"), r.get("subcategory", "unk"))].append(
-                {"prompt": prompt, "completion": comp, "task": r.get("task", "nlu"), "locale": r.get("locale", "unk")}
+            sub = r.get("subcategory", "unk")
+            buckets[(r.get("locale", "unk"), sub)].append(
+                {
+                    "prompt": prompt,
+                    "completion": comp,
+                    "task": r.get("task", "nlu"),
+                    "locale": r.get("locale", "unk"),
+                    "subcategory": sub,
+                }
             )
 
     keys = sorted(buckets.keys())
@@ -72,19 +79,21 @@ def load_and_stratify(gz_path: str, strip_im_end: bool, seed: int = 20261207):
         rng.shuffle(buckets[k])
 
     ordered = []
-    round_idx = 0
+    ptrs = {k: 0 for k in keys}
     while True:
         added = 0
         rkeys = list(keys)
         rng.shuffle(rkeys)
         for k in rkeys:
             lst = buckets[k]
-            if round_idx < len(lst):
-                ordered.append(lst[round_idx])
-                added += 1
+            repeats = 3 if (boost_buckets and k[1] in boost_buckets) else 1
+            for _ in range(repeats):
+                if ptrs[k] < len(lst):
+                    ordered.append(lst[ptrs[k]])
+                    ptrs[k] += 1
+                    added += 1
         if added == 0:
             break
-        round_idx += 1
     return ordered, len(keys)
 
 
@@ -133,6 +142,7 @@ def build_yaml(
     grad_checkpoint: bool,
     use_cosine: bool,
     steps_per_report: int = 25,
+    resume_adapter_file: str = "",
 ) -> str:
     warmup = max(25, int(iters * 0.04))
     decay_steps = max(25, iters - warmup)
@@ -159,6 +169,8 @@ def build_yaml(
         f"  scale: {scale}",
         "  dropout: 0.03",
     ]
+    if resume_adapter_file:
+        lines.append(f'resume_adapter_file: "{resume_adapter_file}"')
     if use_cosine:
         lines.extend([
             "lr_schedule:",
@@ -237,6 +249,9 @@ def main():
     ap.add_argument("--lr", type=float, default=2.2e-4)
     ap.add_argument("--max-seq-len", type=int, default=224)
     ap.add_argument("--out-adapter-dir", required=True)
+    ap.add_argument("--resume-adapter-file", default="")
+    ap.add_argument("--offset-examples", type=int, default=0)
+    ap.add_argument("--boost-buckets", default="")
     args = ap.parse_args()
 
     work_dir = "/tmp/pagent_mlx_work"
@@ -248,8 +263,13 @@ def main():
     download_file(f"{DATASET_BASE}/pagent_nlu_train_12lang.jsonl.gz", train_gz)
     download_file(f"{DATASET_BASE}/pagent_nlu_val_12lang.jsonl.gz", val_gz)
 
+    boost_set = {x.strip() for x in args.boost_buckets.split(",") if x.strip()} or None
     strip_im_end = detect_strip_im_end(args.mlx_model)
-    train_rows, n_strata = load_and_stratify(train_gz, strip_im_end=strip_im_end, seed=20261207)
+    train_rows_all, n_strata = load_and_stratify(train_gz, strip_im_end=strip_im_end, seed=20261207 + args.offset_examples, boost_buckets=boost_set)
+    if args.offset_examples > 0 and args.offset_examples < len(train_rows_all) - 4000:
+        train_rows = train_rows_all[args.offset_examples:]
+    else:
+        train_rows = train_rows_all
     val_rows, _ = load_and_stratify(val_gz, strip_im_end=strip_im_end, seed=99)
 
     with open(os.path.join(data_dir, "train.jsonl"), "w", encoding="utf-8") as wf:
@@ -323,6 +343,7 @@ def main():
             grad_checkpoint=use_grad_ckpt,
             use_cosine=use_cos,
             steps_per_report=25,
+            resume_adapter_file=args.resume_adapter_file,
         ))
 
     t0 = time.time()
