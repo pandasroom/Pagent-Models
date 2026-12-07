@@ -1,0 +1,19 @@
+name: Sync Release Assets (Cloud 10Gbps)
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Copy Pagent-Qwen3-1.7B GGUFs from v1.2.0-17b to v1.0.0
+        run: |
+          mkdir -p /tmp/sync17b
+          gh release download v1.2.0-17b --repo "${{ github.repository }}" --dir /tmp/sync17b --clobber
+          ls -lh /tmp/sync17b
+          gh release upload v1.0.0 /tmp/sync17b/* --repo "${{ github.repository }}" --clobber
+          gh release view v1.0.0 --repo "${{ github.repository }}" --json assets --jq '.assets[] | {name, size}'
