@@ -1,55 +1,144 @@
-name: Cloud Hardware Probe
+name: Cloud MLX-LM Smoke & Speed Benchmark
 on:
   workflow_dispatch:
 
 jobs:
-  probe-macos15:
+  smoke-06b:
     runs-on: macos-15
     steps:
-      - name: Check Apple Silicon Metal & PyTorch MPS / MLX
+      - name: Benchmark Qwen3-0.6B LoRA + Fuse + Verify Merge Formula
         run: |
           python3 -m venv /tmp/v
-          /tmp/v/bin/pip install -q mlx torch
+          /tmp/v/bin/pip install -q -U mlx mlx-lm safetensors torch
+          curl -sL -o /tmp/val.jsonl.gz https://github.com/pandasroom/Pagent-Models/releases/download/dataset-v1/pagent_nlu_val_12lang.jsonl.gz
           /tmp/v/bin/python - << 'PY'
-          import mlx.core as mx, torch, time
-          print("MLX default device:", mx.default_device(), "metal available:", mx.metal.is_available())
-          print("PyTorch MPS available:", torch.backends.mps.is_available())
+          import gzip, json, os, time, subprocess, sys, inspect
+          import mlx.core as mx
+          from mlx_lm.tuner.lora import LoRALinear
+          import mlx_lm.tuner.datasets as mds
+          print("=== LoRALinear.to_linear / fuse source ===")
+          print(inspect.getsource(LoRALinear))
+
+          os.makedirs("/tmp/data", exist_ok=True)
+          rows = []
+          with gzip.open("/tmp/val.jsonl.gz", "rt", encoding="utf-8") as f:
+              for ln in f:
+                  r = json.loads(ln)
+                  if r["task"] == "nlu" and len(r["prompt"]) < 350:
+                      # Strip trailing <|im_end|>\n if mlx_lm adds eos automatically; let's test!
+                      c = r["completion"].strip()
+                      if c.endswith("<|im_end|>"):
+                          c = c[:-len("<|im_end|>")]
+                      rows.append({"prompt": r["prompt"], "completion": c})
+                  if len(rows) >= 120:
+                      break
+          with open("/tmp/data/train.jsonl", "w") as wf:
+              for x in rows[:100]: wf.write(json.dumps(x, ensure_ascii=False) + "\n")
+          with open("/tmp/data/valid.jsonl", "w") as wf:
+              for x in rows[100:120]: wf.write(json.dumps(x, ensure_ascii=False) + "\n")
+
+          cfg = """
+          model: "Qwen/Qwen3-0.6B"
+          train: true
+          fine_tune_type: lora
+          data: "/tmp/data"
+          seed: 42
+          num_layers: 28
+          batch_size: 4
+          iters: 15
+          val_batches: 2
+          learning_rate: 2.0e-4
+          steps_per_report: 5
+          steps_per_eval: 15
+          save_every: 15
+          adapter_path: "/tmp/adapters_06b"
+          max_seq_length: 256
+          grad_checkpoint: true
+          mask_prompt: true
+          lora_parameters:
+            rank: 16
+            scale: 2.0
+            dropout: 0.0
+          """
+          with open("/tmp/cfg06.yaml", "w") as cf: cf.write(cfg)
+
           t0 = time.time()
-          a = mx.random.normal((2048, 2048))
-          b = mx.random.normal((2048, 2048))
-          for _ in range(20):
-              c = a @ b
-          mx.eval(c)
-          dt = time.time() - t0
-          tflops = (20 * 2 * (2048**3)) / dt / 1e12
-          print(f"MLX 2048x2048 matmul: {dt:.3f}s ({tflops:.2f} TFLOPS)")
-          ta = torch.randn(2048, 2048, dtype=torch.float32)
-          tb = torch.randn(2048, 2048, dtype=torch.float32)
-          _ = ta @ tb
-          t1 = time.time()
-          for _ in range(20):
-              tc = ta @ tb
-          dt2 = time.time() - t1
-          print(f"macOS Accelerate AMX FP32 matmul: {dt2:.3f}s ({(20*2*(2048**3))/dt2/1e12:.2f} TFLOPS)")
+          subprocess.check_call([sys.executable, "-m", "mlx_lm", "lora", "--config", "/tmp/cfg06.yaml"])
+          print(f"0.6B 15 iters wall (incl download): {time.time()-t0:.2f}s")
+
+          subprocess.check_call([sys.executable, "-m", "mlx_lm", "fuse", "--model", "Qwen/Qwen3-0.6B", "--adapter-path", "/tmp/adapters_06b", "--save-path", "/tmp/fused_06b"])
+          from safetensors.torch import load_file
+          import glob, torch
+          ad = load_file("/tmp/adapters_06b/adapters.safetensors")
+          print("Sample adapter keys:", list(ad.keys())[:6])
+          fused_st = load_file(sorted(glob.glob("/tmp/fused_06b/*.safetensors"))[0])
+          # Compare against original HF base + manual merge formula!
+          orig_files = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B/snapshots/*/*.safetensors"))
+          orig_st = load_file(orig_files[0])
+          k0_a = [k for k in ad.keys() if k.endswith(".lora_a")][0]
+          base_k = k0_a[:-len(".lora_a")] + ".weight"
+          k0_b = k0_a[:-len(".lora_a")] + ".lora_b"
+          a_t = ad[k0_a].float()
+          b_t = ad[k0_b].float()
+          w_orig = orig_st[base_k].float()
+          w_fused = fused_st[base_k].float()
+          w_manual = (w_orig + 2.0 * (b_t.T @ a_t.T)).to(orig_st[base_k].dtype).float()
+          max_diff = (w_fused - w_manual).abs().max().item()
+          print(f"Manual FP16 merge vs mlx_lm.fuse max_abs_diff on {base_k}: {max_diff:.6e}")
+          assert max_diff < 1e-2, f"Merge mismatch: {max_diff}"
           PY
 
-  probe-ubuntu:
-    runs-on: ubuntu-latest
+  smoke-17b:
+    runs-on: macos-15
     steps:
-      - name: Check Ubuntu CPU TFLOPS
+      - name: Benchmark Qwen3-1.7B-4bit LoRA Speed & Memory
         run: |
           python3 -m venv /tmp/v
-          /tmp/v/bin/pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/v/bin/pip install -q -U mlx mlx-lm
+          curl -sL -o /tmp/val.jsonl.gz https://github.com/pandasroom/Pagent-Models/releases/download/dataset-v1/pagent_nlu_val_12lang.jsonl.gz
           /tmp/v/bin/python - << 'PY'
-          import torch, time
-          for dt_name, dt_type in [("fp32", torch.float32), ("bf16", torch.bfloat16)]:
-              a = torch.randn(2048, 2048, dtype=dt_type)
-              b = torch.randn(2048, 2048, dtype=dt_type)
-              _ = a @ b
-              t0 = time.time()
-              for _ in range(20):
-                  c = a @ b
-              dt = time.time() - t0
-              tflops = (20 * 2 * (2048**3)) / dt / 1e12
-              print(f"Ubuntu CPU {dt_name} matmul ({torch.get_num_threads()} threads): {dt:.3f}s ({tflops:.2f} TFLOPS)")
+          import gzip, json, os, time, subprocess, sys
+          os.makedirs("/tmp/data", exist_ok=True)
+          rows = []
+          with gzip.open("/tmp/val.jsonl.gz", "rt", encoding="utf-8") as f:
+              for ln in f:
+                  r = json.loads(ln)
+                  if r["task"] == "nlu" and len(r["prompt"]) < 350:
+                      c = r["completion"].strip()
+                      if c.endswith("<|im_end|>"):
+                          c = c[:-len("<|im_end|>")]
+                      rows.append({"prompt": r["prompt"], "completion": c})
+                  if len(rows) >= 120:
+                      break
+          with open("/tmp/data/train.jsonl", "w") as wf:
+              for x in rows[:100]: wf.write(json.dumps(x, ensure_ascii=False) + "\n")
+          with open("/tmp/data/valid.jsonl", "w") as wf:
+              for x in rows[100:120]: wf.write(json.dumps(x, ensure_ascii=False) + "\n")
+
+          cfg = """
+          model: "mlx-community/Qwen3-1.7B-4bit"
+          train: true
+          fine_tune_type: lora
+          data: "/tmp/data"
+          seed: 42
+          num_layers: 28
+          batch_size: 4
+          iters: 15
+          val_batches: 2
+          learning_rate: 2.0e-4
+          steps_per_report: 5
+          steps_per_eval: 15
+          save_every: 15
+          adapter_path: "/tmp/adapters_17b"
+          max_seq_length: 256
+          grad_checkpoint: true
+          mask_prompt: true
+          lora_parameters:
+            rank: 16
+            scale: 2.0
+            dropout: 0.0
+          """
+          with open("/tmp/cfg17.yaml", "w") as cf: cf.write(cfg)
+          subprocess.check_call([sys.executable, "-m", "mlx_lm", "lora", "--config", "/tmp/cfg17.yaml"])
+          print("1.7B-4bit 15 iters PASSED!")
           PY
