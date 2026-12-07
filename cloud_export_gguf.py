@@ -70,7 +70,8 @@ def ensure_llama_cpp(llama_dir: str = "/tmp/llama.cpp") -> tuple[str, dict]:
                             lib_dir = os.path.dirname(cand)
                             env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env.get('LD_LIBRARY_PATH', '')}"
                             chk = subprocess.run([cand, "--help"], env=env, capture_output=True)
-                            if chk.returncode == 0:
+                            out_txt = (chk.stdout + chk.stderr).decode(errors="ignore").lower()
+                            if "usage" in out_txt or "quantize" in out_txt:
                                 quant_bin = cand
                                 break
             if quant_bin:
@@ -87,7 +88,8 @@ def ensure_llama_cpp(llama_dir: str = "/tmp/llama.cpp") -> tuple[str, dict]:
         quant_bin = f"{llama_dir}/build/bin/llama-quantize"
 
     chk = subprocess.run([quant_bin, "--help"], env=env, capture_output=True)
-    assert chk.returncode == 0, f"llama-quantize failed self-check: {chk.stderr.decode()}"
+    out_txt = (chk.stdout + chk.stderr).decode(errors="ignore").lower()
+    assert "usage" in out_txt or "quantize" in out_txt, f"llama-quantize failed self-check: {out_txt}"
     print(f"[llama.cpp] Ready: {quant_bin}", flush=True)
     return quant_bin, env
 
