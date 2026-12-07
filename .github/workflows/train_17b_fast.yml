@@ -1,0 +1,70 @@
+name: Fast-Track Cloud Metal GPU Pagent-Qwen3-1.7B -> GGUF
+on:
+  workflow_dispatch:
+    inputs:
+      target_minutes:
+        required: false
+        default: "30"
+      min_iters:
+        required: false
+        default: "260"
+
+permissions:
+  contents: write
+
+jobs:
+  train-17b-fast:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fine-Tune Pagent-Qwen3-1.7B on Cloud Apple Silicon Metal GPU (Time-Bounded)
+        run: |
+          mkdir -p /tmp/out_17b_fast
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U mlx mlx-lm safetensors
+          /tmp/venv/bin/python -u cloud_train_mlx.py \
+            --mlx-model "mlx-community/Qwen3-1.7B-4bit" \
+            --base-hf-model "Qwen/Qwen3-1.7B" \
+            --export-prefix "Pagent-Qwen3-1.7B" \
+            --target-minutes "${{ inputs.target_minutes || '30' }}" \
+            --min-iters "${{ inputs.min_iters || '260' }}" \
+            --max-iters 650 \
+            --batch-size 4 \
+            --rank 24 \
+            --scale 2.0 \
+            --lr 2.6e-4 \
+            --max-seq-len 176 \
+            --boost-buckets "sp.multi_intent,memo.search,memo.note,memo.spec,ppl.gift,hab.pet,hab.home,f.workouts_log,lst.sizes,rem.later,pw.lock" \
+            --out-adapter-dir "/tmp/out_17b_fast"
+      - name: Upload Fast-17B Adapter Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fast-adapters-Pagent-Qwen3-1.7B
+          path: /tmp/out_17b_fast/*
+          retention-days: 14
+
+  export-17b-fast:
+    needs: [train-17b-fast]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fast-adapters-Pagent-Qwen3-1.7B
+          path: /tmp/in_17b_fast
+      - name: Merge onto Pristine FP16 Qwen3-1.7B & Upload GGUFs to v1.2.0-17b
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -q -U torch --index-url https://download.pytorch.org/whl/cpu
+          /tmp/venv/bin/pip install -q -U huggingface_hub safetensors sentencepiece protobuf transformers
+          /tmp/venv/bin/python -u cloud_export_gguf.py \
+            --base-hf-model "Qwen/Qwen3-1.7B" \
+            --adapter-dir "/tmp/in_17b_fast" \
+            --export-prefix "Pagent-Qwen3-1.7B" \
+            --out-dir "/tmp/gguf_17b_fast"
+          gh release view v1.2.0-17b || gh release create v1.2.0-17b --title "Pagent-Qwen3-1.7B Fast-Track Build" --notes "Cloud Metal GPU fine-tuned Pagent-Qwen3-1.7B GGUF build"
+          gh release upload v1.2.0-17b /tmp/gguf_17b_fast/* --clobber
