@@ -1,0 +1,51 @@
+name: Cloud Hardware Probe
+on:
+  workflow_dispatch:
+
+jobs:
+  probe-macos15:
+    runs-on: macos-15
+    steps:
+      - name: Check Apple Silicon Metal & PyTorch MPS / MLX
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
+          system_profiler SPDisplaysDataType || true
+          pip3 install -q mlx torch
+          python3 - << 'PY'
+          import mlx.core as mx, torch, time
+          print("MLX default device:", mx.default_device(), "metal available:", mx.metal.is_available())
+          print("PyTorch MPS available:", torch.backends.mps.is_available())
+          t0 = time.time()
+          a = mx.random.normal((2048, 2048))
+          b = mx.random.normal((2048, 2048))
+          for _ in range(20):
+              c = a @ b
+          mx.eval(c)
+          dt = time.time() - t0
+          tflops = (20 * 2 * (2048**3)) / dt / 1e12
+          print(f"MLX 2048x2048 matmul: {dt:.3f}s ({tflops:.2f} TFLOPS)")
+          PY
+
+  probe-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check EPYC AVX-512 BF16 TFLOPS
+        run: |
+          lscpu | grep -E "Model name|CPU\(s\)|Flags" | head -n 10
+          free -h
+          python3 - << 'PY'
+          import subprocess, sys
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "torch", "--index-url", "https://download.pytorch.org/whl/cpu"])
+          import torch, time
+          torch.set_num_threads(torch.get_num_threads())
+          a = torch.randn(2048, 2048, dtype=torch.bfloat16)
+          b = torch.randn(2048, 2048, dtype=torch.bfloat16)
+          _ = a @ b
+          t0 = time.time()
+          for _ in range(20):
+              c = a @ b
+          dt = time.time() - t0
+          tflops = (20 * 2 * (2048**3)) / dt / 1e12
+          print(f"Ubuntu CPU BF16 2048x2048 matmul ({torch.get_num_threads()} threads): {dt:.3f}s ({tflops:.2f} TFLOPS)")
+          PY
